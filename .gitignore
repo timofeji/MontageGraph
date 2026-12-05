@@ -1,0 +1,19 @@
+# Unreal build output
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+
+# IDE and OS files
+.vs/
+.idea/
+.vscode/
+enc_temp_folder/
+*.sln
+*.suo
+*.user
+*.VC.db
+*.opensdf
+*.sdf
+*.vcxproj*
+.DS_Store
