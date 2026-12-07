@@ -3,7 +3,7 @@
 > [!CAUTION]
 > MontageGraph is experimental and under active development. Expect breaking changes.
 
-![MontageGraph editor](https://github.com/user-attachments/assets/91a6321f-5f5b-4276-8509-3bb26797cafb)
+![The MontageGraph editor: preview viewport, graph, montage timeline and node details](Docs/Images/editor.png)
 
 MontageGraph is a graph-based animation system for Unreal Engine. It links `UAnimMontage`s into
 combos and other chained actions, selects the next action from gameplay tags, and bakes the
@@ -12,9 +12,9 @@ notifies firing. It was developed for [EonBlade](https://store.steampowered.com/
 an online sword-fighting game.
 
 It suits projects where gameplay state and animation data are tightly coupled: many animations that
-can be linked arbitrarily (combos) with their own blend settings and fade timings, and still need
-finer control over individual states; or melee combat that needs precise hit detection with lag
-compensation.
+can be linked arbitrarily (combos) with their own blend settings and fade timings while keeping
+fine-grained control over individual states, or melee combat that needs precise hit detection with
+lag compensation.
 
 ## Why not anim notifies?
 
@@ -36,7 +36,7 @@ Feedback, criticism and contributions are welcome.
   similar to the [approach used by Digital Confectioners](https://www.youtube.com/watch?v=YpikjrkqNoA&t=4s).
   Super-sampled sections let animators cover motion too fast for smooth trajectories.
 
-  ![Collision sweep](https://github.com/user-attachments/assets/c25ba3cd-884e-4948-95bc-f97a0f1d0742)
+  ![In-game swept collision volumes drawn by MontageGraph.ShowCollisionTracers](Docs/Images/collision-sweep.png)
 
 - **Efficient action search.** Designers choose how montages are selected with edge conditions and
   node adjacencies. An edge is normally a single `FGameplayTag` (`UMGEdge_Tag`: one container
@@ -56,15 +56,25 @@ Feedback, criticism and contributions are welcome.
 
 ### Editor
 
-- **Collision gizmos and visualization.** Preview and edit collision shapes in the viewport.
+- **Collision gizmos and visualization.** Preview and edit collision shapes in the viewport. Scrubbing
+  a collision section draws the volume the weapon sweeps and the baked path it follows.
+
+  ![Scrubbing a collision section in the preview viewport](Docs/Images/collision-preview.gif)
+
 - **Custom timeline.** A dope sheet for montage sections, collision, gameplay effects and events,
   roughly inspired by [Cascadeur](https://cascadeur.com/). The notify editor has barely changed in a
   decade because it already does most of what you want; this one targets structured gameplay data.
 
-  ![Timeline editor](https://github.com/user-attachments/assets/cc41c7f1-be42-46aa-9974-dc5c7d158cfd)
+  ![Montage timeline with sequence, collision and gameplay event tracks](Docs/Images/timeline.png)
 
 - **Blend handles.** Drag handles on a montage's clip to set the fade-in and fade-out in its default
   blend settings, as in the clip fades of most [DAWs](https://en.wikipedia.org/wiki/Digital_audio_workstation).
+- **Live debugging.** During Play In Editor, the toolbar lists every actor whose component runs the
+  open graph, labeled with the world it runs in (server or client), so each Play In Editor window's
+  copy can be told apart. Pick one and the graph follows it.
+
+  ![Debugging a graph during Play In Editor](Docs/Images/debugger.png)
+
 - **Animation modifiers on selection.** Add, edit and apply animation modifiers to every sequence
   behind the selected nodes. See [Animation modifiers](Docs/AnimationModifiers.md).
 
@@ -92,9 +102,10 @@ Feedback, criticism and contributions are welcome.
    preview skeletal mesh. The collision bake samples that mesh's proportions; set **Bake Reference
    Mesh** on the graph to bake against a different one.
 3. Add an entry node with an entry tag, author montage nodes and edges, and add timeline tracks
-   (collision, gameplay effects, events) to each node. A new edge is a **Link**, which the walk never
-   takes; give each edge the walk should follow a rule in its details (usually **Tag**). The graph bakes as you edit and again when
-   you save. Problems show in the **Message Log** under **Montage Graph** and on the nodes.
+   (collision, gameplay effects, events) to each node. A new edge is a **Link**, which the walk
+   never takes; give each edge the walk should follow a rule in its details (usually **Tag**). The
+   graph bakes as you edit and again when you save. Problems show in the **Message Log** under
+   **Montage Graph** and on the nodes.
 4. Add a `UMontageGraphComponent` (or a subclass) to your character, then at begin play call
    `SetGraph`, `Init` with the mesh's anim instance, and `SetAbilitySystemComponent` if you use
    gameplay effect tracks or stack-count edges.
@@ -171,6 +182,12 @@ windows, then the world sweep), then resolves strike-versus-strike contacts from
 strikes filed, so contact verdicts never depend on component tick order. There is no
 per-component collision tick function.
 
+Fighters whose hurt bodies are placed by the game rather than kept in the physics scene can
+implement `IMGStrikeTarget` and register via `UMGCollisionSubsystem::RegisterTarget`. The solver
+spatial-hashes registered targets once per pass, gathers bodies only for targets a sweep can reach,
+and runs Chaos narrow-phase sweeps (`MGNarrowPhase`) in parallel alongside scene queries. Non-strike
+projectiles can query the same registry with `SweepTargets`.
+
 ### Bodies: author the weapon once, preview it everywhere
 
 A montage's collision window says when and from where to sweep (socket, sample density, time range).
@@ -196,7 +213,7 @@ body looks identical in both.
 | dotted paths, outline at the end | where the window goes next, and where it closes |
 | bead, whisker and outline | a hit: impact point, the struck surface's normal, the shape where the sweep touched |
 
-Colour is state, never identity: no hue comes from a window index or a fighter. Identity goes in
+Color is state, never identity: no hue comes from a window index or a fighter. Identity goes in
 labels.
 
 | Tone | Means |
@@ -216,8 +233,8 @@ on the frame you stopped at. Volumes and lines show through geometry, dimmed.
 The shaded fill is `/MontageGraph/Debug/M_MGCollisionVolume` (translucent, unlit, depth test off).
 Nothing references it, so a cooked build only has it if you add `/MontageGraph/Debug` to
 **Project Settings > Packaging > Additional Asset Directories to Cook**; without it the renderer
-still draws every outline. In builds without
-debug drawing (`UE_ENABLE_DEBUG_DRAWING`, so Shipping and Test) none of this is compiled.
+still draws every outline. In builds without debug drawing (`UE_ENABLE_DEBUG_DRAWING`, so Shipping
+and Test) none of this is compiled.
 
 ## Console reference
 
@@ -244,9 +261,23 @@ and `MontageGraph.InvalidateForSequence`.
 Editor defaults are under **Project Settings > Plugins > Montage Graph** (saved to `DefaultGame.ini`,
 section `[/Script/MontageGraphEditor.MontageGraphEditorSettings]`). Set `DefaultCollisionSocket` (the
 default collision mount) and `DefaultCollisionTraceChannel` for your skeleton and trace channels, and
-the `Strike*` values (`StrikePivotBone`, `StrikeChainRootBone`, `StrikeBaseStep`, ...) to tune the
-collision bake. The pivot-bone defaults (`pelvis`, `spine_01`) are the UE Mannequin's; the bake warns
-when a bone is missing. Existing segment overrides take precedence.
+the `Strike*` values (`StrikePivotBone`, `StrikeChainRootBone`, `StrikeAimEndBone`, `StrikeBaseStep`, ...)
+to tune the collision bake. The bone defaults (`pelvis`, `spine_01`, `head`) are the UE Mannequin's; the
+bake warns when a bone is missing. Existing segment overrides take precedence.
+
+Each sample also records the aim chain: the joints from `StrikePivotBone` up to the last joint that
+branches (where the arms attach), found on the bake mesh's skeleton the same way an aim solver
+ending at `StrikeAimEndBone` finds it. An aim turn bends that chain joint by joint
+(`MGStrike::AimChainMotion`), so an anim graph that spreads the same turn up the spine with
+`MGStrike::AimChainTurn` and `MGStrike::AimChainStep` draws the weapon where it sweeps. A bank baked
+before the chain (version 2) still sweeps with its aim turned rigidly about the pivot;
+`MontageGraph.RebakeTracks <Graph> MontageTrack_CollisionCache` re-bakes just the collision tracks
+of a graph.
+
+A sample's `WindowChainRoot`, the mean chain root over its window, is derived on load rather than
+baked. `FMGStrikePosture::ChainShift` uses it for a pose whose hips follow only part of the clip's
+own hip motion (a layered attack riding on locomotion), scaling the sample's offset from
+`WindowChainRoot` by `ChainRootFollow`.
 
 ## License
 
