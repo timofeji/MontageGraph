@@ -8,15 +8,49 @@ void UCollisionTracerBank::PostLoad()
 {
 	Super::PostLoad();
 
+	// Derived, so a bank baked before it carries it too.
+	DeriveWindowChainRoots();
+
 	// A stale bank deserialises cleanly and looks well formed; it just means something different.  Say so
 	// at load rather than letting it sweep somewhere plausible-but-wrong.  IsCurrent() keeps it off the
 	// solver either way.
-	if (BankVersion != CurrentBankVersion && (!Samples.IsEmpty() || !Segments.IsEmpty()))
+	if (IsStale() && (!Samples.IsEmpty() || !Segments.IsEmpty()))
 	{
-		UE_LOG(LogMontageGraph, Error,
-			TEXT("UCollisionTracerBank '%s': baked at version %d, code expects %d. It will not sweep until the "
-			     "owning montage graph is re-baked."),
-			*GetPathName(), BankVersion, CurrentBankVersion);
+		if (IsCurrent())
+		{
+			UE_LOG(LogMontageGraph, Log,
+				TEXT("UCollisionTracerBank '%s': baked at version %d without the aim chain; its aim turns rigidly "
+				     "until the owning montage graph is re-baked (version %d)."),
+				*GetPathName(), BankVersion, CurrentBankVersion);
+		}
+		else
+		{
+			UE_LOG(LogMontageGraph, Error,
+				TEXT("UCollisionTracerBank '%s': baked at version %d, code expects %d. It will not sweep until the "
+				     "owning montage graph is re-baked."),
+				*GetPathName(), BankVersion, CurrentBankVersion);
+		}
+	}
+}
+
+void UCollisionTracerBank::DeriveWindowChainRoots()
+{
+	for (const FCollisionSweepSegment& Segment : Segments)
+	{
+		if (Segment.SampleCount <= 0 || Segment.SampleOffset < 0 || Segment.SampleOffset + Segment.SampleCount > Samples.Num())
+		{
+			continue;
+		}
+		FVector Sum = FVector::ZeroVector;
+		for (int32 Each = 0; Each < Segment.SampleCount; ++Each)
+		{
+			Sum += Samples[Segment.SampleOffset + Each].ChainRoot;
+		}
+		const FVector3f Mean(Sum / Segment.SampleCount);
+		for (int32 Each = 0; Each < Segment.SampleCount; ++Each)
+		{
+			Samples[Segment.SampleOffset + Each].WindowChainRoot = Mean;
+		}
 	}
 }
 
@@ -139,5 +173,6 @@ void UCollisionTracerBank::SortAndValidate()
 		ensureAlwaysMsgf(Seg.StartTime <= Seg.EndTime,
 			TEXT("UCollisionTracerBank: Segment[%d] has an inverted range [%.3f, %.3f]."), i, Seg.StartTime, Seg.EndTime);
 	}
+	DeriveWindowChainRoots();
 }
 #endif

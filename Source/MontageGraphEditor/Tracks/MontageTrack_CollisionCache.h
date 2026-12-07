@@ -50,16 +50,27 @@ public:
 
 	/**
 	 * The mount's pose at one montage time, as the bake records it: root-relative component space on Mesh,
-	 * with the pivot and chain-root bones the runtime posture needs.  THE sampling rule — the bake and the
-	 * montage-graph viewport both call it, so the preview always shows what was baked.
+	 * with the pivot, chain-root and aim-chain bones the runtime posture needs.  THE sampling rule — the bake
+	 * and the montage-graph viewport both call it, so the preview always shows what was baked.
 	 */
 	bool EvaluateSample(const UAnimMontage& Montage, const USkeletalMesh* Mesh, float MontageTime, FMGStrikeSample& Out) const;
+
+	/**
+	 * The aim chain a sample records on Mesh (or Montage's skeleton): the anim graph's aim solver's chain, from
+	 * the pivot bone up to the last joint something else hangs off.  Empty where it cannot be found.
+	 */
+	static TArray<FName> FindAimChain(const UAnimMontage& Montage, const USkeletalMesh* Mesh);
 
 	/** Every sample the bake would record for this window, in time order (MGStrike::SampleAdaptively). */
 	void BuildSamples(const UAnimMontage& Montage, const USkeletalMesh* Mesh, TArray<FMGStrikeSample>& OutSamples) const;
 
 	/** The project's sampling bounds (UMontageGraphEditorSettings). */
 	static FMGAdaptiveSampling GetSamplingSettings();
+
+private:
+	/** EvaluateSample with the aim chain found once for a whole window. */
+	bool EvaluateSample(const UAnimMontage& Montage, const USkeletalMesh* Mesh, float MontageTime,
+	                    TConstArrayView<FName> AimChain, FMGStrikeSample& Out) const;
 };
 
 

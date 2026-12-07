@@ -1,7 +1,9 @@
 // Copyright (c) Timofej Jermolaev. Licensed under the MIT License; see LICENSE.
 #include "MontageTrack_CollisionCache.h"
+#include "MGMontagePose.h"
 
 #include "AnimPose.h"
+#include "Algo/AllOf.h"
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/Skeleton.h"
@@ -61,73 +63,33 @@ namespace MGCollisionBake
 		}
 		return false;
 	}
+}
 
-	/**
-	 * Where the runtime puts the mesh root for Sequence at Time, in component space.  Root motion is extracted
-	 * onto the capsule and the root locked (by RootMotionRootLock); a sequence without root motion renders
-	 * its root as animated.
-	 */
-	static FTransform RenderedRoot(const UAnimSequence& Sequence, const FAnimPose& Pose, const FName RootBone,
-	                               const FReferenceSkeleton& RefSkeleton, const FAnimPoseEvaluationOptions& Options)
-	{
-		const FTransform Animated = UAnimPoseExtensions::GetBonePose(Pose, RootBone, EAnimPoseSpaces::World);
-		if (!Sequence.bEnableRootMotion && !Sequence.bForceRootLock)
-		{
-			return Animated;
-		}
-
-		switch (Sequence.RootMotionRootLock)
-		{
-		case ERootMotionRootLock::Zero:
-			return FTransform::Identity;
-		case ERootMotionRootLock::AnimFirstFrame:
-		{
-			FAnimPose First;
-			UAnimPoseExtensions::GetAnimPoseAtTime(&Sequence, 0.0, Options, First);
-			return UAnimPoseExtensions::GetBonePose(First, RootBone, EAnimPoseSpaces::World);
-		}
-		case ERootMotionRootLock::RefPose:
-		default:
-			return RefSkeleton.GetNum() > 0 ? RefSkeleton.GetRefBonePose()[0] : FTransform::Identity;
-		}
-	}
+TArray<FName> UMotionTrackCollisionSegment::FindAimChain(const UAnimMontage& Montage, const USkeletalMesh* Mesh)
+{
+	const USkeleton* Skeleton = Mesh ? Mesh->GetSkeleton() : Montage.GetSkeleton();
+	const FReferenceSkeleton* RefSkeleton = Mesh ? &Mesh->GetRefSkeleton() : (Skeleton ? &Skeleton->GetReferenceSkeleton() : nullptr);
+	return RefSkeleton ? MGMontagePose::FindAimChain(*RefSkeleton) : TArray<FName>();
 }
 
 bool UMotionTrackCollisionSegment::EvaluateSample(const UAnimMontage& Montage, const USkeletalMesh* Mesh,
                                                   const float MontageTime, FMGStrikeSample& Out) const
+{
+	return EvaluateSample(Montage, Mesh, MontageTime, FindAimChain(Montage, Mesh), Out);
+}
+
+bool UMotionTrackCollisionSegment::EvaluateSample(const UAnimMontage& Montage, const USkeletalMesh* Mesh,
+                                                  const float MontageTime, const TConstArrayView<FName> AimChain,
+                                                  FMGStrikeSample& Out) const
 {
 	if (SocketToSample.IsNone() || Montage.SlotAnimTracks.IsEmpty())
 	{
 		return false;
 	}
 
-	// The slot's own timeline; a missing slot falls back to the first, which single-slot montages are.
-	const FAnimTrack* SlotTrack = &Montage.SlotAnimTracks[0].AnimTrack;
-	for (const FSlotAnimationTrack& Slot : Montage.SlotAnimTracks)
-	{
-		if (Slot.SlotName == SlotName)
-		{
-			SlotTrack = &Slot.AnimTrack;
-			break;
-		}
-	}
-
-	// The anim segment playing at this time, mapped through it (play rate, start offset, looping) exactly as
-	// the montage player maps it.
-	const UAnimSequence* Sequence = nullptr;
+	// The anim segment the slot plays at this time, mapped through it exactly as the montage player maps it.
 	float PositionInAnim = 0.f;
-	for (const FAnimSegment& AnimSeg : SlotTrack->AnimSegments)
-	{
-		if (MontageTime < AnimSeg.StartPos || MontageTime > AnimSeg.StartPos + AnimSeg.GetLength())
-		{
-			continue;
-		}
-		Sequence = Cast<UAnimSequence>(AnimSeg.GetAnimationData(MontageTime, PositionInAnim));
-		if (Sequence)
-		{
-			break;
-		}
-	}
+	const UAnimSequence* Sequence = MGMontagePose::FindSequenceAt(Montage, SlotName, MontageTime, PositionInAnim);
 	if (!Sequence)
 	{
 		return false;
@@ -162,7 +124,7 @@ bool UMotionTrackCollisionSegment::EvaluateSample(const UAnimMontage& Montage, c
 	// Component space, the root's own animation replaced by where the runtime renders the root.
 	const FName      RootBone = RefSkeleton.GetBoneName(0);
 	const FTransform Animated = UAnimPoseExtensions::GetBonePose(Pose, RootBone, EAnimPoseSpaces::World);
-	const FTransform Rendered = MGCollisionBake::RenderedRoot(*Sequence, Pose, RootBone, RefSkeleton, Options);
+	const FTransform Rendered = MGMontagePose::RenderedRoot(*Sequence, Pose, RootBone, RefSkeleton, Options);
 	const FTransform ToRendered = Animated.Inverse() * Rendered;
 
 	const FTransform Mount = MountCS * ToRendered;
@@ -171,16 +133,27 @@ bool UMotionTrackCollisionSegment::EvaluateSample(const UAnimMontage& Montage, c
 	Out.Rotation = Mount.GetRotation().GetNormalized();
 
 	const UMontageGraphEditorSettings* Settings = GetDefault<UMontageGraphEditorSettings>();
+	TArray<FName> Bones;
+	UAnimPoseExtensions::GetBoneNames(Pose, Bones);
 	const auto BoneLocation = [&](const FName Bone, const FVector& Fallback)
 	{
-		TArray<FName> Bones;
-		UAnimPoseExtensions::GetBoneNames(Pose, Bones);
 		return Bones.Contains(Bone)
 			? ToRendered.TransformPosition(UAnimPoseExtensions::GetBonePose(Pose, Bone, EAnimPoseSpaces::World).GetLocation())
 			: Fallback;
 	};
 	Out.Pivot     = BoneLocation(Settings->StrikePivotBone, Rendered.GetLocation());
 	Out.ChainRoot = BoneLocation(Settings->StrikeChainRootBone, Out.Pivot);
+
+	// The aim chain, all of it or none: a sample without it turns rigidly about the pivot.
+	Out.AimJointCount = 0;
+	if (AimChain.Num() <= FMGStrikeSample::MaxAimJoints
+		&& Algo::AllOf(AimChain, [&Bones](const FName Joint) { return Bones.Contains(Joint); }))
+	{
+		for (const FName Joint : AimChain)
+		{
+			Out.AimJoints[Out.AimJointCount++] = FVector3f(BoneLocation(Joint, FVector::ZeroVector));
+		}
+	}
 	return true;
 }
 
@@ -189,9 +162,10 @@ void UMotionTrackCollisionSegment::BuildSamples(const UAnimMontage& Montage, con
 {
 	const float Start = FMath::Max(0.f, static_cast<float>(StartTime));
 	const float End   = FMath::Min(Montage.GetPlayLength(), static_cast<float>(EndTime));
-	MGStrike::SampleAdaptively([this, &Montage, Mesh](const float Time, FMGStrikeSample& Out)
+	const TArray<FName> AimChain = FindAimChain(Montage, Mesh);
+	MGStrike::SampleAdaptively([this, &Montage, Mesh, &AimChain](const float Time, FMGStrikeSample& Out)
 	{
-		return EvaluateSample(Montage, Mesh, Time, Out);
+		return EvaluateSample(Montage, Mesh, Time, AimChain, Out);
 	}, Start, End, GetSamplingSettings(), OutSamples);
 }
 
@@ -271,6 +245,7 @@ void UMontageTrack_CollisionCache::BakeToNode(UMGNode_Montage* RuntimeNode, FMGB
 		const TPair<FName, const TCHAR*> RequiredBones[] = {
 			{Settings->StrikePivotBone, TEXT("Strike Pivot Bone")},
 			{Settings->StrikeChainRootBone, TEXT("Strike Chain Root Bone")},
+			{Settings->StrikeAimEndBone, TEXT("Strike Aim End Bone")},
 		};
 		for (const TPair<FName, const TCHAR*>& Required : RequiredBones)
 		{
@@ -282,6 +257,15 @@ void UMontageTrack_CollisionCache::BakeToNode(UMGNode_Montage* RuntimeNode, FMGB
 					*GetNameSafe(BakeSkeleton), Required.Value);
 			}
 		}
+	}
+
+	// The aim chain each sample records, once per bake: say which joints, or that the aim will turn rigidly.
+	const TArray<FName> AimChain = UMotionTrackCollisionSegment::FindAimChain(*Montage, Mesh);
+	if (!Segments.IsEmpty())
+	{
+		UE_LOG(LogMontageGraphEditor, Log, TEXT("Collision bake '%s': aim chain %s."), *DisplayName,
+			AimChain.IsEmpty() ? TEXT("not found, so the aim turns rigidly about the pivot")
+				: *FString::JoinBy(AimChain, TEXT(" > "), [](const FName Joint) { return Joint.ToString(); }));
 	}
 
 	TArray<FMGStrikeSample> Samples;

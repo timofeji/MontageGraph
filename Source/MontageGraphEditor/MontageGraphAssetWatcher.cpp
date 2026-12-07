@@ -437,9 +437,13 @@ static void MGRebakeTracks(const TArray<FString>& Args)
 {
 	if (Args.Num() < 1)
 	{
-		UE_LOG(LogMontageGraphEditor, Error, TEXT("Usage: MontageGraph.RebakeTracks <MontageGraphObjectPath>"));
+		UE_LOG(LogMontageGraphEditor, Error, TEXT("Usage: MontageGraph.RebakeTracks <MontageGraphObjectPath> [TrackClassName]"));
 		return;
 	}
+
+	// Optionally one kind of track only, by class name with or without its prefix (MontageTrack_CollisionCache):
+	// a bake format change re-bakes what it changed and leaves every other payload as it is.
+	const FString TrackClassFilter = Args.Num() > 1 ? Args[1] : FString();
 
 	UMontageGraph* Graph = LoadObject<UMontageGraph>(nullptr, *Args[0]);
 	UMontageEdGraph* EdGraph = Graph ? Cast<UMontageEdGraph>(Graph->EditorGraph) : nullptr;
@@ -469,6 +473,11 @@ static void MGRebakeTracks(const TArray<FString>& Args)
 			{
 				continue;
 			}
+			if (!TrackClassFilter.IsEmpty() && Track->GetClass()->GetName() != TrackClassFilter
+				&& Track->GetClass()->GetPrefixCPP() + Track->GetClass()->GetName() != TrackClassFilter)
+			{
+				continue;
+			}
 
 			EdGraph->ScheduleRebuild(EMGRebuildScope::TrackPayload, MontageNode, Track);
 			++TrackCount;
@@ -488,7 +497,8 @@ static void MGRebakeTracks(const TArray<FString>& Args)
 static FAutoConsoleCommand MGRebakeTracksCmd(
 	TEXT("MontageGraph.RebakeTracks"),
 	TEXT("Re-bake every non-structural track of every node in a montage graph through the "
-	     "track-scoped path. The compiled table must come out identical to a full re-bake."),
+	     "track-scoped path, or only the tracks of one class (a second argument, e.g. MontageTrack_CollisionCache). "
+	     "The compiled table must come out identical to a full re-bake. Marks the graphs dirty and does NOT save them."),
 	FConsoleCommandWithArgsDelegate::CreateStatic(&MGRebakeTracks));
 
 #undef LOCTEXT_NAMESPACE

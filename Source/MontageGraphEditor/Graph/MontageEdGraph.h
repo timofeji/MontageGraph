@@ -156,6 +156,14 @@ public:
 	 */
 	void FlushPendingRebuilds();
 
+	/**
+	 * Re-bake every connected montage node whole, node by node (EMGRebuildScope::Node), and drain at once.  Every
+	 * node's payloads and compiled record come out fresh, extension payloads included; the topology, and the payload
+	 * packages of nodes no longer in the graph, are left as they are (RebuildRuntimeGraph re-derives and sweeps
+	 * those).  Returns how many nodes were re-baked.
+	 */
+	int32 RebakeAllNodes();
+
 	UMontageGraph* GetMontageGraphModel() const;
 	void            RebuildGraphForEdge(UMontageGraph* OwningGraph, UMGEdNode_Edge* EdGraphEdge);
 

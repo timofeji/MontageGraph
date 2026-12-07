@@ -43,6 +43,42 @@ struct MONTAGEGRAPH_API FMGStrikeSample
 	 */
 	UPROPERTY()
 	FVector ChainRoot = FVector::ZeroVector;
+
+	/**
+	 * ChainRoot averaged over the sample's whole collision window, same space.  Under a layered attack the drawn
+	 * blend root follows part of the clip's own blend-root motion about this (FMGStrikePosture::ChainRootFollow).
+	 * Derived from the window's samples (UCollisionTracerBank::DeriveWindowChainRoots); zero: unknown.
+	 */
+	UPROPERTY()
+	FVector3f WindowChainRoot = FVector3f::ZeroVector;
+
+	/** The most aim-chain joints a sample records. */
+	static constexpr int32 MaxAimJoints = 8;
+
+	/**
+	 * The aim chain at this time, same space: the pivot first, then each joint up to the one the arms hang off.
+	 * The anim graph's aim solver turns each of these by its share of the aim about itself, so the arms land
+	 * where MGStrike::AimChainMotion puts them, not where a rigid turn about the pivot would.  Zero joints: a
+	 * version-2 bake, which turns rigidly about Pivot.
+	 */
+	UPROPERTY()
+	uint8 AimJointCount = 0;
+
+	UPROPERTY()
+	FVector3f AimJoints[MaxAimJoints];
+
+	FMGStrikeSample()
+	{
+		for (FVector3f& Joint : AimJoints)
+		{
+			Joint = FVector3f::ZeroVector;
+		}
+	}
+
+	TConstArrayView<FVector3f> GetAimJoints() const
+	{
+		return TConstArrayView<FVector3f>(AimJoints, FMath::Min<int32>(AimJointCount, MaxAimJoints));
+	}
 };
 
 /** One collision window of a node, as baked. */
@@ -86,9 +122,11 @@ struct MONTAGEGRAPH_API FCollisionSweepSegment
 /**
  * Every collision window of one montage-graph node, baked.
  *
- * Version 2.  A version-1 bank stored socket positions minus a root location, with component-space
- * rotation and an implied even spacing; none of that survives, and a v1 bank is refused at load (it would
- * sweep somewhere plausible but wrong).  Re-bake the owning graph.
+ * Version 3 adds the aim chain to each sample.  A version-2 bank still sweeps, its aim turned rigidly about
+ * the pivot, which puts the weapon a few centimetres off the drawn one at a steep aim until it is re-baked.
+ * A version-1 bank stored socket positions minus a root location, with component-space rotation and an
+ * implied even spacing; none of that survives, and it is refused at load (it would sweep somewhere plausible
+ * but wrong).  Re-bake the owning graph.
  */
 UCLASS()
 class MONTAGEGRAPH_API UCollisionTracerBank : public UObject
@@ -106,13 +144,25 @@ public:
 	UPROPERTY()
 	float MontageLength = 0.f;
 
-	static constexpr int32 CurrentBankVersion = 2;
+	static constexpr int32 CurrentBankVersion = 3;
+
+	/** The oldest bake that still sweeps where the weapon is (see the class comment). */
+	static constexpr int32 OldestSweepableBankVersion = 2;
 
 	UPROPERTY()
 	int32 BankVersion = 0;
 
-	/** False for a bank from an older bake (or an empty one): it must not be swept. */
-	FORCEINLINE bool IsCurrent() const { return BankVersion == CurrentBankVersion && !Samples.IsEmpty(); }
+	/** False for a bank from a bake too old to sweep (or an empty one): it must not be swept. */
+	FORCEINLINE bool IsCurrent() const
+	{
+		return BankVersion >= OldestSweepableBankVersion && BankVersion <= CurrentBankVersion && !Samples.IsEmpty();
+	}
+
+	/** Baked before the current version, sweepable or not: re-bake the owning graph. */
+	FORCEINLINE bool IsStale() const { return BankVersion != CurrentBankVersion; }
+
+	/** Stamp every sample with its window's mean chain root (FMGStrikeSample::WindowChainRoot).  Load and bake call it. */
+	void DeriveWindowChainRoots();
 
 	FORCEINLINE float AlphaToTime(const float Alpha) const { return Alpha * MontageLength; }
 	FORCEINLINE float TimeToAlpha(const float Time) const

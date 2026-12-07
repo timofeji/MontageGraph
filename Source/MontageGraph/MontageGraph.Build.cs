@@ -16,10 +16,12 @@ public class MontageGraph : ModuleRules
 			"GameplayAbilities",
 		});
 
+		// Chaos/PhysicsCore: the narrowphase a target's bodies are swept with (Collision/MGNarrowPhase).
 		// RenderCore/RHI: the collision debug's scene proxy (Collision/MGCollisionDebugComponent).
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"AssetRegistry",
+			"Chaos",
 			"PhysicsCore",
 			"RenderCore",
 			"RHI",

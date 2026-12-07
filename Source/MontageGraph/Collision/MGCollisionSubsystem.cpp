@@ -6,6 +6,7 @@
 #include "Engine/World.h"
 #include "MGCollisionDebug.h"
 #include "MGCollisionDebugComponent.h"
+#include "MGNarrowPhase.h"
 #include "MGStrikeKinematics.h"
 #include "MontageGraph/MontageGraphComponent.h"
 
@@ -71,44 +72,81 @@ bool UMGCollisionSubsystem::IsStrikeRegistered(const UMontageGraphComponent* Str
 	});
 }
 
-void UMGCollisionSubsystem::RegisterTarget(UPrimitiveComponent* Component, const ECollisionChannel Channel)
+void UMGCollisionSubsystem::RegisterTarget(UObject* Target, const ECollisionChannel Channel)
 {
-	if (!Component)
+	IMGStrikeTarget* Interface = Cast<IMGStrikeTarget>(Target);
+	if (!ensureMsgf(Interface, TEXT("%s is not an IMGStrikeTarget"), *GetNameSafe(Target)))
 	{
 		return;
 	}
-	for (const FMGStrikeTarget& Target : Targets)
+	for (FMGStrikeTarget& Registered : Targets)
 	{
-		if (Target.Component.Get() == Component)
+		if (Registered.Target.GetObject() == Target)
 		{
+			Registered.Channel = Channel;
 			return;
 		}
 	}
-
-	FMGStrikeTarget& Target  = Targets.AddDefaulted_GetRef();
-	Target.Component         = Component;
-	Target.Channel           = Channel;
-	Target.OriginalResponse  = Component->GetCollisionResponseToChannel(Channel);
-
-	// The registry answers for it from now on; the scene must not answer a second time.
-	Component->SetCollisionResponseToChannel(Channel, ECR_Ignore);
+	FMGStrikeTarget& Registered = Targets.AddDefaulted_GetRef();
+	Registered.Target  = TWeakInterfacePtr<IMGStrikeTarget>(Interface);
+	Registered.Channel = Channel;
 }
 
-void UMGCollisionSubsystem::UnregisterTarget(UPrimitiveComponent* Component)
+void UMGCollisionSubsystem::UnregisterTarget(const UObject* Target)
 {
-	for (int32 Index = Targets.Num() - 1; Index >= 0; --Index)
+	Targets.RemoveAllSwap([Target](const FMGStrikeTarget& Registered)
 	{
-		const FMGStrikeTarget& Target = Targets[Index];
-		UPrimitiveComponent* Registered = Target.Component.Get();
-		if (Registered && Registered == Component)
+		return !Registered.Target.IsValid() || Registered.Target.GetObject() == Target;
+	});
+}
+
+namespace
+{
+	/** The component a target's hits report, while it can be struck at all. */
+	UPrimitiveComponent* StrikableComponent(const IMGStrikeTarget& Target)
+	{
+		UPrimitiveComponent* Component = Target.GetStrikeTargetComponent();
+		return Component && Component->IsRegistered() && Component->IsCollisionEnabled() ? Component : nullptr;
+	}
+
+	/**
+	 * The earliest of a target's bodies a shape meets going from Start to End, as a hit on the target: its component
+	 * and owner, the body's bone and item.  Bodies whose box the sweep's box misses are not swept.
+	 */
+	bool SweepBodies(FHitResult& OutHit, const FVector& Start, const FVector& End, const FQuat& Rotation,
+	                 const FCollisionShape& Shape, const FBox& Swept, TConstArrayView<FMGTargetBody> Bodies,
+	                 TConstArrayView<FBox> BodyBounds, UPrimitiveComponent* Component, int32& InOutSweeps)
+	{
+		bool bHit = false;
+		for (int32 Index = 0; Index < Bodies.Num(); ++Index)
 		{
-			Registered->SetCollisionResponseToChannel(Target.Channel, Target.OriginalResponse);
-			Targets.RemoveAtSwap(Index);
+			if (!Swept.Intersect(BodyBounds[Index]))
+			{
+				continue;
+			}
+			const FMGTargetBody& Body = Bodies[Index];
+			FHitResult Hit;
+			++InOutSweeps;
+			if (MGNarrowPhase::Sweep(Hit, Start, End, Rotation, Shape, Body.Shape, Body.Location, Body.Rotation)
+				&& (!bHit || Hit.Time < OutHit.Time))
+			{
+				Hit.Component       = Component;
+				Hit.HitObjectHandle = FActorInstanceHandle(Component->GetOwner());
+				Hit.BoneName        = Body.Bone;
+				Hit.Item            = Body.Item;
+				OutHit = Hit;
+				bHit   = true;
+			}
 		}
-		else if (!Registered)
-		{
-			Targets.RemoveAtSwap(Index);
-		}
+		return bHit;
+	}
+
+	FBox SweptBox(const FVector& Start, const FVector& End, const FCollisionShape& Shape)
+	{
+		FBox Box(ForceInit);
+		Box += Start;
+		Box += End;
+		return Box.ExpandBy(Shape.GetExtent().Size());
 	}
 }
 
@@ -116,31 +154,32 @@ bool UMGCollisionSubsystem::SweepTargets(FHitResult& OutHit, const FVector& Star
                                          const FCollisionShape& Shape, const ECollisionChannel Channel,
                                          TFunctionRef<bool(const UPrimitiveComponent& Target)> Accept) const
 {
-	// The swept shape's box, to skip the narrowphase for every capsule nowhere near it.
-	const FVector Extent = Shape.GetExtent();
-	const float   Radius = static_cast<float>(Extent.Size());
-	FBox Swept(ForceInit);
-	Swept += Start;
-	Swept += End;
-	Swept = Swept.ExpandBy(Radius);
+	const FBox Swept = SweptBox(Start, End, Shape);
 
 	bool bHit = false;
-	for (const FMGStrikeTarget& Target : Targets)
+	int32 Sweeps = 0;
+	TArray<FMGTargetBody> Bodies;
+	TArray<FBox> BodyBounds;
+	for (const FMGStrikeTarget& Registered : Targets)
 	{
-		UPrimitiveComponent* Component = Target.Component.Get();
-		if (!Component || Target.Channel != Channel || !Component->IsRegistered() || !Component->IsCollisionEnabled()
-			|| !Swept.Intersect(Component->Bounds.GetBox()) || !Accept(*Component))
+		const IMGStrikeTarget* Target = Registered.Target.Get();
+		UPrimitiveComponent* Component = Target && Registered.Channel == Channel ? StrikableComponent(*Target) : nullptr;
+		if (!Component || !Swept.Intersect(Target->GetStrikeTargetBounds()) || !Accept(*Component))
 		{
 			continue;
 		}
 
+		Bodies.Reset();
+		Target->GetStrikeTargetBodies(Bodies);
+		BodyBounds.Reset();
+		for (const FMGTargetBody& Body : Bodies)
+		{
+			BodyBounds.Add(MGNarrowPhase::Bounds(Body.Shape, Body.Location, Body.Rotation));
+		}
 		FHitResult Hit;
-		if (Component->SweepComponent(Hit, Start, End, Rotation, Shape, /*bTraceComplex=*/false)
+		if (SweepBodies(Hit, Start, End, Rotation, Shape, Swept, Bodies, BodyBounds, Component, Sweeps)
 			&& (!bHit || Hit.Time < OutHit.Time))
 		{
-			Hit.bBlockingHit = true;
-			Hit.Component    = Component;
-			Hit.HitObjectHandle = FActorInstanceHandle(Component->GetOwner());
 			OutHit = Hit;
 			bHit   = true;
 		}
@@ -237,24 +276,44 @@ void UMGCollisionSubsystem::Tick(const float DeltaTime)
 #endif
 }
 
-void UMGCollisionSubsystem::BuildTargetGrid()
+void UMGCollisionSubsystem::GatherTargets()
 {
 	using namespace MGCollisionSolverCVars;
 
+	PassTargets.Reset();
+	PassBodies.Reset();
+	PassBodyBounds.Reset();
 	TargetCells.Reset();
-	for (int32 Index = 0; Index < Targets.Num(); ++Index)
+	JobTargets.Reset();
+	JobTargets.SetNum(Pass.Jobs.Num());
+
+	const auto CellOf = [](const FVector& Point)
 	{
-		const UPrimitiveComponent* Component = Targets[Index].Component.Get();
-		if (!Component || !Component->IsRegistered() || !Component->IsCollisionEnabled())
+		return FIntVector(FMath::FloorToInt(Point.X / TargetCellSize), FMath::FloorToInt(Point.Y / TargetCellSize),
+			FMath::FloorToInt(Point.Z / TargetCellSize));
+	};
+
+	// Where each target can be this pass.
+	for (const FMGStrikeTarget& Registered : Targets)
+	{
+		const IMGStrikeTarget* Target = Registered.Target.Get();
+		UPrimitiveComponent* Component = Target ? StrikableComponent(*Target) : nullptr;
+		const FBox Bounds = Component ? Target->GetStrikeTargetBounds() : FBox(ForceInit);
+		if (!Bounds.IsValid)
 		{
 			continue;
 		}
 
-		const FBox Box = Component->Bounds.GetBox();
-		const FIntVector Min(FMath::FloorToInt(Box.Min.X / TargetCellSize), FMath::FloorToInt(Box.Min.Y / TargetCellSize),
-		                     FMath::FloorToInt(Box.Min.Z / TargetCellSize));
-		const FIntVector Max(FMath::FloorToInt(Box.Max.X / TargetCellSize), FMath::FloorToInt(Box.Max.Y / TargetCellSize),
-		                     FMath::FloorToInt(Box.Max.Z / TargetCellSize));
+		const int32 Index = PassTargets.AddDefaulted();
+		FMGTargetPass& Entry = PassTargets[Index];
+		Entry.Target    = Target;
+		Entry.Component = Component;
+		Entry.Owner     = Component->GetOwner();
+		Entry.Channel   = Registered.Channel;
+		Entry.Bounds    = Bounds;
+
+		const FIntVector Min = CellOf(Bounds.Min);
+		const FIntVector Max = CellOf(Bounds.Max);
 		for (int32 X = Min.X; X <= Max.X; ++X)
 		for (int32 Y = Min.Y; Y <= Max.Y; ++Y)
 		for (int32 Z = Min.Z; Z <= Max.Z; ++Z)
@@ -262,7 +321,61 @@ void UMGCollisionSubsystem::BuildTargetGrid()
 			TargetCells.FindOrAdd(FIntVector(X, Y, Z)).Add(Index);
 		}
 	}
-	SET_DWORD_STAT(STAT_MGCollisionNumTargets, Targets.Num());
+	SET_DWORD_STAT(STAT_MGCollisionNumTargets, PassTargets.Num());
+	if (PassTargets.IsEmpty())
+	{
+		return;
+	}
+
+	// The targets each job's region reaches, once each.
+	for (int32 JobIndex = 0; JobIndex < Pass.Jobs.Num(); ++JobIndex)
+	{
+		const FMGBodyJob& Job = Pass.Jobs[JobIndex];
+		const FMGStrikeRecord& Record = Pass.Strikes[Job.Strike];
+		if (Job.NumSteps <= 0 || !Job.Region.IsValid)
+		{
+			continue;
+		}
+		const FIntVector Min = CellOf(Job.Region.Min);
+		const FIntVector Max = CellOf(Job.Region.Max);
+		for (int32 X = Min.X; X <= Max.X; ++X)
+		for (int32 Y = Min.Y; Y <= Max.Y; ++Y)
+		for (int32 Z = Min.Z; Z <= Max.Z; ++Z)
+		{
+			const auto* Cell = TargetCells.Find(FIntVector(X, Y, Z));
+			if (!Cell)
+			{
+				continue;
+			}
+			for (const int32 TargetIndex : *Cell)
+			{
+				FMGTargetPass& Entry = PassTargets[TargetIndex];
+				if (Entry.Channel == Job.Channel && Entry.Bounds.Intersect(Job.Region)
+					&& !Record.IgnoredActors.Contains(Entry.Owner) && !JobTargets[JobIndex].Contains(TargetIndex))
+				{
+					JobTargets[JobIndex].Add(TargetIndex);
+					Entry.bReached = true;
+				}
+			}
+		}
+	}
+
+	// The bodies of every target reached: where the game has them now, once each.
+	for (int32 TargetIndex = 0; TargetIndex < PassTargets.Num(); ++TargetIndex)
+	{
+		FMGTargetPass& Entry = PassTargets[TargetIndex];
+		Entry.FirstBody = PassBodies.Num();
+		if (Entry.bReached)
+		{
+			Entry.Target->GetStrikeTargetBodies(PassBodies);
+		}
+		Entry.NumBodies = PassBodies.Num() - Entry.FirstBody;
+		for (int32 Body = Entry.FirstBody; Body < PassBodies.Num(); ++Body)
+		{
+			const FMGTargetBody& Placed = PassBodies[Body];
+			PassBodyBounds.Add(MGNarrowPhase::Bounds(Placed.Shape, Placed.Location, Placed.Rotation));
+		}
+	}
 }
 
 void UMGCollisionSubsystem::QueryJob(const int32 JobIndex, TArray<FMGStrikeHit>& OutHits) const
@@ -279,35 +392,9 @@ void UMGCollisionSubsystem::QueryJob(const int32 JobIndex, TArray<FMGStrikeHit>&
 
 	const FMGCollisionBody& Body = Job.Body.Body;
 
-	// Targets this job's region touches, once each.
-	TArray<int32, TInlineAllocator<16>> Candidates;
-	if (!TargetCells.IsEmpty())
-	{
-		const FBox& Region = Job.Region;
-		const FIntVector Min(FMath::FloorToInt(Region.Min.X / TargetCellSize), FMath::FloorToInt(Region.Min.Y / TargetCellSize),
-		                     FMath::FloorToInt(Region.Min.Z / TargetCellSize));
-		const FIntVector Max(FMath::FloorToInt(Region.Max.X / TargetCellSize), FMath::FloorToInt(Region.Max.Y / TargetCellSize),
-		                     FMath::FloorToInt(Region.Max.Z / TargetCellSize));
-		for (int32 X = Min.X; X <= Max.X; ++X)
-		for (int32 Y = Min.Y; Y <= Max.Y; ++Y)
-		for (int32 Z = Min.Z; Z <= Max.Z; ++Z)
-		{
-			if (const auto* Cell = TargetCells.Find(FIntVector(X, Y, Z)))
-			{
-				for (const int32 TargetIndex : *Cell)
-				{
-					const FMGStrikeTarget& Target = Targets[TargetIndex];
-					const UPrimitiveComponent* Component = Target.Component.Get();
-					if (Component && Target.Channel == Job.Channel
-						&& Component->Bounds.GetBox().Intersect(Region)
-						&& !Record.IgnoredActors.Contains(Component->GetOwner()))
-					{
-						Candidates.AddUnique(TargetIndex);
-					}
-				}
-			}
-		}
-	}
+	// The targets this job's region reaches (GatherTargets).
+	const TConstArrayView<int32> Candidates = JobTargets.IsValidIndex(JobIndex) ? TConstArrayView<int32>(JobTargets[JobIndex])
+		: TConstArrayView<int32>();
 
 	// One overlap over everything the scene sweeps below could touch.  Nothing there, no sweep can hit.
 	bool bSceneCandidates = true;
@@ -363,20 +450,24 @@ void UMGCollisionSubsystem::QueryJob(const int32 JobIndex, TArray<FMGStrikeHit>&
 			}
 		}
 
-		for (const int32 TargetIndex : Candidates)
+		// Each target's earliest body, as a hit on the target: one per target a step, as one component gave.
+		if (!Candidates.IsEmpty())
 		{
-			UPrimitiveComponent* Component = Targets[TargetIndex].Component.Get();
-			if (!Component)
+			const FBox Swept = SweptBox(StartLocation, EndLocation, Shape);
+			int32 Sweeps = 0;
+			for (const int32 TargetIndex : Candidates)
 			{
-				continue;
+				const FMGTargetPass& Target = PassTargets[TargetIndex];
+				FHitResult Hit;
+				if (Swept.Intersect(Target.Bounds)
+					&& SweepBodies(Hit, StartLocation, EndLocation, Rotation, Shape, Swept,
+						TConstArrayView<FMGTargetBody>(PassBodies).Slice(Target.FirstBody, Target.NumBodies),
+						TConstArrayView<FBox>(PassBodyBounds).Slice(Target.FirstBody, Target.NumBodies), Target.Component, Sweeps))
+				{
+					Emit(Hit);
+				}
 			}
-			FHitResult Hit;
-			INC_DWORD_STAT(STAT_MGCollisionNumTargetSweeps);
-			if (Component->SweepComponent(Hit, StartLocation, EndLocation, Rotation, Shape, /*bTraceComplex=*/false))
-			{
-				Hit.bBlockingHit = true;
-				Emit(Hit);
-			}
+			INC_DWORD_STAT_BY(STAT_MGCollisionNumTargetSweeps, Sweeps);
 		}
 	}
 }
@@ -508,7 +599,7 @@ void UMGCollisionSubsystem::Solve()
 	TArray<FMGStrikeHit> Hits;
 	{
 		SCOPE_CYCLE_COUNTER(STAT_MGCollisionQuery);
-		BuildTargetGrid();
+		GatherTargets();
 
 		TArray<TArray<FMGStrikeHit>> PerJob;
 		PerJob.SetNum(Pass.Jobs.Num());
@@ -640,11 +731,10 @@ void UMGCollisionSubsystem::Solve()
 
 void UMGCollisionSubsystem::Deinitialize()
 {
-	for (int32 Index = Targets.Num() - 1; Index >= 0; --Index)
-	{
-		UnregisterTarget(Targets[Index].Component.Get());
-	}
 	Targets.Reset();
+	PassTargets.Reset();
+	PassBodies.Reset();
+	PassBodyBounds.Reset();
 	Strikes.Reset();
 	Pass.Reset();
 

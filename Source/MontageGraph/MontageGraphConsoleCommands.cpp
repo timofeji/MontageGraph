@@ -135,6 +135,12 @@ namespace MontageGraphValidation
 			++NumErrors;
 			UE_LOG(LogMontageGraph, Error, TEXT("montagegraph.validate '%s': %s"), *GetNameSafe(Graph), *Message);
 		}
+
+		/** Works as it is, but is worth fixing: not counted as an error. */
+		void Warning(const UMontageGraph* Graph, const FString& Message)
+		{
+			UE_LOG(LogMontageGraph, Warning, TEXT("montagegraph.validate '%s': %s"), *GetNameSafe(Graph), *Message);
+		}
 	};
 
 	static void CheckMontage(const UMontageGraph* Graph, const FMGCompiledNode& Node, const UAnimMontage& Montage,
@@ -196,10 +202,17 @@ namespace MontageGraphValidation
 			}
 		}
 
-		if (Bank.BankVersion != UCollisionTracerBank::CurrentBankVersion)
+		// The version alone: an empty bank was reported above.
+		if (Bank.BankVersion < UCollisionTracerBank::OldestSweepableBankVersion
+			|| Bank.BankVersion > UCollisionTracerBank::CurrentBankVersion)
 		{
 			Report.Error(Graph, FString::Printf(TEXT("node '%s': tracer bank '%s' was baked at version %d, code expects %d."),
 				*NodeName, *Bank.GetName(), Bank.BankVersion, UCollisionTracerBank::CurrentBankVersion));
+		}
+		else if (Bank.IsStale())
+		{
+			Report.Warning(Graph, FString::Printf(TEXT("node '%s': tracer bank '%s' was baked at version %d without the aim chain; "
+				"re-bake for version %d."), *NodeName, *Bank.GetName(), Bank.BankVersion, UCollisionTracerBank::CurrentBankVersion));
 		}
 	}
 

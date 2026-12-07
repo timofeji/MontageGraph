@@ -1,6 +1,8 @@
 // Copyright (c) Timofej Jermolaev. Licensed under the MIT License; see LICENSE.
 #include "MontageTrack_Sections.h"
 
+#include "Algo/StableSort.h"
+#include "Animation/AnimMontage.h"
 #include "DetailCategoryBuilder.h"
 #include "DetailLayoutBuilder.h"
 #include "DetailWidgetRow.h"
@@ -867,44 +869,43 @@ FSlateIcon UMontageTrack_Sections::GetTrackIcon() const
 	return FSlateIcon(FMontageGraphEditorStyle::Get().GetStyleSetName(), "MontageGraph.Node.Icon.Selector");
 }
 
+void MontageGraphSections::BuildSections(const TConstArrayView<FMarker> Markers, TArray<FCompositeSection>& Out)
+{
+	static const FName DefaultName(TEXT("Default"));
+
+	TArray<FMarker> Sorted(Markers.GetData(), Markers.Num());
+	Algo::StableSortBy(Sorted, &FMarker::Time);
+	if (!Sorted.ContainsByPredicate([](const FMarker& Marker) { return Marker.Name == DefaultName; }))
+	{
+		Sorted.Insert(FMarker{ DefaultName, 0.f, NAME_None }, 0);
+	}
+
+	Out.Reset(Sorted.Num());
+	for (int32 Index = 0; Index < Sorted.Num(); ++Index)
+	{
+		FCompositeSection& Section = Out.AddDefaulted_GetRef();
+		Section.SectionName = Sorted[Index].Name;
+		Section.SetTime(Sorted[Index].Time);
+		Section.NextSectionName = !Sorted[Index].Next.IsNone() ? Sorted[Index].Next
+			: Sorted.IsValidIndex(Index + 1) ? Sorted[Index + 1].Name
+			: NAME_None;
+	}
+}
+
 void UMontageTrack_Sections::ApplyToMontage(UAnimMontage* Montage) const
 {
 	if (!Montage)
 		return;
 
-	// Sort sections by start time
-	TArray<UDopeSheetTrackSegment*> Sorted = Segments;
-	Sorted.Sort([](const UDopeSheetTrackSegment& A, const UDopeSheetTrackSegment& B) {
-		return A.StartTime < B.StartTime;
-	});
-
-	Montage->CompositeSections.Reset();
-
-	for (UDopeSheetTrackSegment* Raw : Sorted)
+	TArray<MontageGraphSections::FMarker> Markers;
+	for (const UDopeSheetTrackSegment* Raw : Segments)
 	{
-		UMontageSectionsTrack_Marker* Marker = Cast<UMontageSectionsTrack_Marker>(Raw);
-		if (!Marker)
-			continue;
-
-		FCompositeSection CompositeSection;
-		CompositeSection.SectionName = Marker->SectionName;
-		CompositeSection.SetTime(static_cast<float>(Marker->StartTime));
-		// Preserve the explicit next-section link (NAME_None means default sequential)
-		CompositeSection.NextSectionName = Marker->NextSectionName;
-		Montage->CompositeSections.Add(CompositeSection);
+		if (const UMontageSectionsTrack_Marker* Marker = Cast<UMontageSectionsTrack_Marker>(Raw))
+		{
+			Markers.Add({ Marker->SectionName, static_cast<float>(Marker->StartTime), Marker->NextSectionName });
+		}
 	}
-
-	// Ensure a "Default" section always exists at the start of the montage
-	const bool bHasDefault = Montage->CompositeSections.ContainsByPredicate(
-		[](const FCompositeSection& S) { return S.SectionName == FName("Default"); });
-	if (!bHasDefault)
-	{
-		FCompositeSection DefaultSection;
-		DefaultSection.SectionName     = FName("Default");
-		DefaultSection.NextSectionName = NAME_None;
-		DefaultSection.SetTime(0.f);
-		Montage->CompositeSections.Insert(DefaultSection, 0);
-	}
+	MontageGraphSections::BuildSections(Markers, Montage->CompositeSections);
 
 	FProperty*            Prop = nullptr;
 	FPropertyChangedEvent PropertyEvent(Prop);

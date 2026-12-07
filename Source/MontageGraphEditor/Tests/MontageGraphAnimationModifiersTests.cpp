@@ -21,6 +21,7 @@
 #include "Slate/SMontageGraphAnimationModifiers.h"
 #include "Tests/MontageGraphTestModifier.h"
 #include "Tracks/MontageTrack_Sequences.h"
+#include "UObject/UObjectGlobals.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 
@@ -140,6 +141,9 @@ bool FMontageGraphModifiersBulkTest::RunTest(const FString& Parameters)
 	Panel->OnClassPicked(Class);
 	TestEqual(TEXT("Panel binds two unique native instances"), Panel->ModifierDetails->GetSelectedObjects().Num(), 2);
 	TestEqual(TEXT("Existing instance settings retained"), Mode->GetUnderlyingProperty()->GetSignedIntPropertyValue(Mode->ContainerPtrToValuePtr<void>(Initial[0])), Local);
+	// The engine checks for unresolved pins after every undo and redo; assets still streaming in leave
+	// some, which trips an ensure at random.
+	FlushAsyncLoading();
 	GEditor->UndoTransaction();
 	TestEqual(TEXT("Undo removes newly added modifier"), UMontageGraphAnimationModifiers::GetModifiers({FreshB.Get()}, Class).Num(), 0);
 	TestEqual(TEXT("Undo retains pre-existing modifier"), UMontageGraphAnimationModifiers::GetModifiers({FreshA.Get()}, Class).Num(), 1);

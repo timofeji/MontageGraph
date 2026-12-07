@@ -13,6 +13,37 @@ FQuat FMGStrikePosture::MakeAimRotation(const float ControlPitch, const float Ya
 	return MeshRelativeRotation.Inverse() * InActor * MeshRelativeRotation;
 }
 
+float FMGStrikePosture::CrouchDropAt(const float CrouchAlpha, const float CrouchDrop, const float CrouchFloor,
+	const float PelvisHeight)
+{
+	const float Drop = FMath::Clamp(CrouchAlpha, 0.f, 1.f) * FMath::Max(CrouchDrop, 0.f);
+	return CrouchFloor > 0.f ? FMath::Min(Drop, FMath::Max(PelvisHeight - CrouchFloor, 0.f)) : Drop;
+}
+
+float FMGStrikePosture::MontageDrop(const float PelvisHeight) const
+{
+	return CrouchDropAt(CrouchAlpha, CrouchDrop, CrouchFloor, PelvisHeight);
+}
+
+FVector FMGStrikePosture::ChainShift(const FVector& SampleChainRoot, const FVector& WindowChainRoot,
+	const float PivotHeight) const
+{
+	const float Alpha = FMath::Clamp(CrouchAlpha, 0.f, 1.f);
+	const float Share = FMath::Clamp(LegShare, 0.f, 1.f);
+
+	// Locomotion's share carries the upper body onto its blend root, which still follows part of the clip's own;
+	// without that root, or the sample's, it moves nothing.
+	const FVector Follow = WindowChainRoot.IsZero() ? FVector::ZeroVector
+		: FMath::Clamp(ChainRootFollow, 0.f, 1.f) * (SampleChainRoot - WindowChainRoot);
+	const auto Layered = [&](const FVector& Root)
+	{
+		return Root.IsZero() || SampleChainRoot.IsZero() ? FVector::ZeroVector : Root + Follow - SampleChainRoot;
+	};
+	const FVector OnLocomotion = FMath::Lerp(Layered(StandChainRoot), Layered(CrouchChainRoot), Alpha);
+	const FVector Dropped(0.f, 0.f, -MontageDrop(PivotHeight));
+	return Share * OnLocomotion + (1.f - Share) * Dropped;
+}
+
 FMGStrikeFrame FMGStrikeFrameSpan::At(const float Time) const
 {
 	const float Span = EndTime - BeginTime;
@@ -52,6 +83,12 @@ FMGStrikeSample Interpolate(const FMGStrikeSample& A, const FMGStrikeSample& B, 
 	Out.Rotation  = FQuat::Slerp(A.Rotation, B.Rotation, Alpha).GetNormalized();
 	Out.Pivot     = FMath::Lerp(A.Pivot, B.Pivot, Alpha);
 	Out.ChainRoot = FMath::Lerp(A.ChainRoot, B.ChainRoot, Alpha);
+	Out.WindowChainRoot = FMath::Lerp(A.WindowChainRoot, B.WindowChainRoot, Alpha);
+	Out.AimJointCount = FMath::Min(A.AimJointCount, B.AimJointCount);
+	for (int32 Joint = 0; Joint < Out.AimJointCount; ++Joint)
+	{
+		Out.AimJoints[Joint] = FMath::Lerp(A.AimJoints[Joint], B.AimJoints[Joint], Alpha);
+	}
 	return Out;
 }
 
@@ -61,23 +98,74 @@ FTransform PostureMount(const FMGStrikeSample& Sample, const FMGStrikePosture& P
 	FQuat   Rotation = Sample.Rotation;
 	FVector Pivot    = Sample.Pivot;
 
-	// Crouch: where locomotion owns the legs it owns everything below the blend root, so the whole upper
-	// body (mount and pivot alike) rides on the crouched blend root instead of the montage's own.
-	if (Posture.CrouchAlpha > 0.f)
+	// The whole upper body (mount, pivot and chain alike) moves with the blend root: onto locomotion's where it
+	// owns the legs, standing or crouched, and straight down where the montage owns them and the fighter crouches.
+	const FVector Shift = Posture.ChainShift(Sample.ChainRoot, FVector(Sample.WindowChainRoot), Sample.Pivot.Z);
+	Location += Shift;
+	Pivot    += Shift;
+
+	if (Posture.AimRotation.Equals(FQuat::Identity, 1.e-6f))
 	{
-		const FVector Shift = (Posture.CrouchChainRoot - Sample.ChainRoot) * FMath::Clamp(Posture.CrouchAlpha, 0.f, 1.f);
-		Location += Shift;
-		Pivot    += Shift;
+		return FTransform(Rotation, Location);
 	}
 
-	// Aim: a rigid rotation of the upper body about the pivot.
-	if (!Posture.AimRotation.Equals(FQuat::Identity, 1.e-6f))
+	// Aim: the spine bends joint by joint, as the anim graph bends it, and carries the arms with it.
+	const TConstArrayView<FVector3f> Baked = Sample.GetAimJoints();
+	if (!Baked.IsEmpty())
 	{
-		Location = Pivot + Posture.AimRotation.RotateVector(Location - Pivot);
-		Rotation = Posture.AimRotation * Rotation;
+		TArray<FVector, TInlineAllocator<FMGStrikeSample::MaxAimJoints>> Joints;
+		for (const FVector3f& Joint : Baked)
+		{
+			Joints.Add(FVector(Joint) + Shift);
+		}
+		const FTransform Motion = AimChainMotion(Joints, Posture.AimRotation, Posture.AimPivotShare);
+		return FTransform((Motion.GetRotation() * Rotation).GetNormalized(), Motion.TransformPosition(Location));
 	}
 
+	// A sample baked without its chain: a rigid turn of the upper body about the pivot.
+	Location = Pivot + Posture.AimRotation.RotateVector(Location - Pivot);
+	Rotation = Posture.AimRotation * Rotation;
 	return FTransform(Rotation, Location);
+}
+
+FQuat AimChainTurn(const int32 Index, const int32 BranchIndex, const float PivotShare, const FQuat& Turn)
+{
+	float Share;
+	if (Index < 0)
+	{
+		Share = 0.f;
+	}
+	else if (Index == 0)
+	{
+		Share = PivotShare;
+	}
+	else
+	{
+		// Max'd at 1: a chain whose branch is its pivot carries the whole turn from the first joint above it.
+		Share = PivotShare + (1.f - PivotShare) * (static_cast<float>(Index) / static_cast<float>(FMath::Max(BranchIndex, 1)));
+	}
+	return FQuat::Slerp(FQuat::Identity, Turn, FMath::Clamp(Share, 0.f, 1.f)).GetNormalized();
+}
+
+FTransform AimChainStep(const FTransform& ParentMotion, const FQuat& Accumulated, const FQuat& ParentAccumulated,
+                        const FVector& Joint)
+{
+	// This joint's own share, on top of what its parent already carried, about where its parent carried it.
+	const FQuat   Increment = (Accumulated * ParentAccumulated.Inverse()).GetNormalized();
+	const FVector Carried   = ParentMotion.TransformPosition(Joint);
+	return ParentMotion * FTransform(Increment, Carried - Increment.RotateVector(Carried));
+}
+
+FTransform AimChainMotion(const TConstArrayView<FVector> Joints, const FQuat& Turn, const float PivotShare)
+{
+	const int32 BranchIndex = Joints.Num() - 1;
+	FTransform Motion = FTransform::Identity;
+	for (int32 Index = 0; Index <= BranchIndex; ++Index)
+	{
+		Motion = AimChainStep(Motion, AimChainTurn(Index, BranchIndex, PivotShare, Turn),
+			AimChainTurn(Index - 1, BranchIndex, PivotShare, Turn), Joints[Index]);
+	}
+	return Motion;
 }
 
 FTransform MountWorld(const FMGStrikeSample& Sample, const FMGStrikeFrame& Frame)
@@ -102,9 +190,7 @@ void BodyWorld(const FTransform& Mount, const FMGCollisionBody& Body, const FQua
 FTransform FrameAsTransform(const FMGStrikeFrame& Frame, const FVector& Pivot, const FVector& ChainRoot)
 {
 	const FMGStrikePosture& Posture = Frame.Posture;
-	const FVector Shift = Posture.CrouchAlpha > 0.f
-		? (Posture.CrouchChainRoot - ChainRoot) * FMath::Clamp(Posture.CrouchAlpha, 0.f, 1.f)
-		: FVector::ZeroVector;
+	const FVector Shift = Posture.ChainShift(ChainRoot, FVector::ZeroVector, Pivot.Z);
 	const FVector P = Pivot + Shift;
 
 	// Component space: shift, then turn about the (shifted) pivot.  Then the component's own transform.

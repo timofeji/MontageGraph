@@ -8,6 +8,29 @@
 #include "MontageGraph/Nodes/MGNode_Montage.h"
 #include "MontageTrack_Sections.generated.h"
 
+struct FCompositeSection;
+
+/** The composite sections a sections track writes into its node's montage. */
+namespace MontageGraphSections
+{
+	/** One section marker as authored. */
+	struct FMarker
+	{
+		FName Name;
+		float Time = 0.f;
+		/** The section that plays after this one: NAME_None falls through to the next one in time. */
+		FName Next;
+	};
+
+	/**
+	 * The montage's sections for Markers, in time order (markers at the same time keep their order): "Default" at 0
+	 * first when no marker has that name, each None link resolved to the next section in time, and the last section
+	 * left at None, where the montage ends.  A link a marker was given (its own name for a loop, or any other) is
+	 * kept.  An unresolved None would end the montage at that section's end: the montage blends out there while
+	 * whatever times the node by its full length (an attack's phases, its root motion) runs on.
+	 */
+	MONTAGEGRAPHEDITOR_API void BuildSections(TConstArrayView<FMarker> Markers, TArray<FCompositeSection>& Out);
+}
 
 #if WITH_EDITOR
 UCLASS()

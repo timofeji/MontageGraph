@@ -8,6 +8,7 @@
 #include "MGEdNode.h"
 #include "MGEdNode_Selector.h"
 #include "MontageGraph/Nodes/MGEdge.h"
+#include "Kismet2/CompilerResultsLog.h"
 
 UMGEdNode_Edge::UMGEdNode_Edge()
 {
@@ -166,6 +167,16 @@ void UMGEdNode_Edge::PinConnectionListChanged(UEdGraphPin* Pin)
 		}
 
 		DestroyNode();
+	}
+}
+
+void UMGEdNode_Edge::ValidateNodeDuringCompilation(FCompilerResultsLog& MessageLog) const
+{
+	// Not Super: the base check is for RuntimeNode, which edges never have.
+	if (RuntimeEdge == nullptr)
+	{
+		MessageLog.Error(TEXT("The link from @@ to @@ has no runtime edge and will not compile. Delete it and draw it again."),
+		                 GetStartNode(), GetEndNode());
 	}
 }
 

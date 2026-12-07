@@ -58,6 +58,14 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Collision|Bake")
 	FName StrikeChainRootBone = TEXT("spine_01");
 
+	/**
+	 * The top of the aim chain: the bake records each joint from StrikePivotBone up to the last one something
+	 * else hangs off (the arms), which the runtime bends the way an aim solver ending here bends the spine
+	 * (MGStrike::AimChainMotion).  The default matches the UE Mannequin skeleton.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Collision|Bake")
+	FName StrikeAimEndBone = TEXT("head");
+
 	/** Seed spacing of the adaptive sampler.  Bisection only ever adds samples. */
 	UPROPERTY(config, EditAnywhere, Category = "Collision|Bake", meta = (ClampMin = "0.001", ForceUnits = "s"))
 	float StrikeBaseStep = 1.f / 60.f;

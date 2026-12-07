@@ -9,10 +9,13 @@
 #include "GameplayTagContainer.h"
 #include "MGCollisionBody.h"
 #include "MGCollisionDebug.h"
+#include "MGStrikeTarget.h"
 #include "Subsystems/WorldSubsystem.h"
+#include "UObject/WeakInterfacePtr.h"
 
 #include "MGCollisionSubsystem.generated.h"
 
+class AActor;
 class UMGCollisionDebugComponent;
 class UMontageGraphComponent;
 class UPrimitiveComponent;
@@ -155,20 +158,32 @@ struct FMGStrikeTick
 };
 
 /**
- * A primitive the solver tests directly instead of through the physics scene — a fighter's hit capsules.
- *
- * Hundreds of fighters means hundreds of capsules that move every frame; leaving them to the scene query made
- * every sweep pay the broadphase for all of them.  Registered targets live in a uniform grid rebuilt once a
- * tick and are swept against one at a time (UPrimitiveComponent::SweepComponent: the same narrowphase, exact).
- * While registered, the component ignores the channel in the scene, so nothing can hit it twice.
+ * A target the solver strikes as bodies the game places rather than through the physics scene: a fighter
+ * (IMGStrikeTarget).  Hundreds of fighters means hundreds of body sets that move every frame; the scene would make
+ * every sweep pay the broadphase for all of them, and a fighter's bodies are where the game models them, not where
+ * a physics body was last moved.  Registered targets live in a uniform grid rebuilt once a pass, and only a target
+ * some sweep may reach is asked for its bodies.
  */
 struct FMGStrikeTarget
 {
-	TWeakObjectPtr<UPrimitiveComponent> Component;
+	TWeakInterfacePtr<IMGStrikeTarget> Target;
 	TEnumAsByte<ECollisionChannel> Channel = ECC_Visibility;
+};
 
-	/** The component's own response to Channel before registration, restored on unregister. */
-	TEnumAsByte<ECollisionResponse> OriginalResponse = ECR_Block;
+/** A registered target in one pass: where it can be, and its bodies once a sweep may reach it. */
+struct FMGTargetPass
+{
+	/** Valid for the pass: gathered and read on the game thread before anything can unregister it. */
+	const IMGStrikeTarget* Target = nullptr;
+	UPrimitiveComponent* Component = nullptr;
+	const AActor* Owner = nullptr;
+	TEnumAsByte<ECollisionChannel> Channel = ECC_Visibility;
+	FBox Bounds = FBox(ForceInit);
+
+	/** Some job's region reaches it, so its bodies were gathered: [FirstBody, FirstBody + NumBodies). */
+	bool bReached = false;
+	int32 FirstBody = 0;
+	int32 NumBodies = 0;
 };
 
 /**
@@ -176,8 +191,9 @@ struct FMGStrikeTarget
  *
  *   1. PREPARE   (game thread) every strike: its effect windows, then the polyline each collision window
  *                travels this tick, its bodies, its contact volumes.  Pure description — nothing is hit yet.
- *   2. QUERY     (parallel) every body job: one prefilter overlap over its region, then its steps against the
- *                physics scene (world geometry) and against the registered targets in the job's cells.
+ *   2. QUERY     the targets each job's region reaches, and their bodies (game thread); then (parallel) every
+ *                body job: one prefilter overlap over its region, then its steps against the physics scene (world
+ *                geometry) and against those targets' bodies (MGNarrowPhase).
  *   3. ORDER     every hit and every strike-vs-strike contact, by the moment inside the tick it happened.
  *   4. DISPATCH  (game thread) in that order.  An event whose strike was re-armed or disarmed by an earlier
  *                one is dropped, so a blade that stopped on a wall at 0.3 of the tick never reaches the
@@ -205,18 +221,18 @@ public:
 	bool IsStrikeRegistered(const UMontageGraphComponent* Strike) const;
 
 	/**
-	 * Test Component against strikes on Channel directly rather than through the scene.  Idempotent.  The
-	 * component stops responding to Channel in the scene until it is unregistered.
+	 * Strike Target's bodies on Channel (Target implements IMGStrikeTarget).  Idempotent.  A target whose component
+	 * is unregistered or has no collision (a fighter who died) is left out of every pass until it has again.
 	 */
-	void RegisterTarget(UPrimitiveComponent* Component, ECollisionChannel Channel);
-	void UnregisterTarget(UPrimitiveComponent* Component);
+	void RegisterTarget(UObject* Target, ECollisionChannel Channel);
+	void UnregisterTarget(const UObject* Target);
 
 	/**
-	 * Sweep one shape against the targets registered on Channel -- the fighters' hit capsules, which a scene query
-	 * on that channel no longer sees -- for something that is not a strike yet must reach fighters exactly as a
-	 * blade does: a thrown weapon.  The earliest blocking hit whose component Accept allows, or false.
+	 * Sweep one shape against the bodies of the targets registered on Channel -- the fighters, whom no scene query
+	 * sees -- for something that is not a strike yet must reach fighters exactly as a blade does: a thrown weapon.
+	 * The earliest hit on a target whose component Accept allows, or false.
 	 *
-	 * Walks the target list rather than the grid, which only exists inside Solve.
+	 * Asks every target near the sweep for its bodies, rather than the pass's grid, which only exists inside Solve.
 	 */
 	bool SweepTargets(FHitResult& OutHit, const FVector& Start, const FVector& End, const FQuat& Rotation,
 	                  const FCollisionShape& Shape, ECollisionChannel Channel,
@@ -246,12 +262,19 @@ private:
 
 	TArray<FMGStrikeTarget> Targets;
 
-	/** Cell -> indices into Targets, rebuilt each pass. */
-	TMap<FIntVector, TArray<int32, TInlineAllocator<4>>> TargetCells;
-
 	FMGStrikeTick Pass;
 
-	void BuildTargetGrid();
+	/** This pass's targets, their bodies (with each body's box), and the targets each job may reach. */
+	TArray<FMGTargetPass> PassTargets;
+	TArray<FMGTargetBody> PassBodies;
+	TArray<FBox> PassBodyBounds;
+	TArray<TArray<int32, TInlineAllocator<4>>> JobTargets;
+
+	/** Cell -> indices into PassTargets, rebuilt each pass. */
+	TMap<FIntVector, TArray<int32, TInlineAllocator<4>>> TargetCells;
+
+	/** Game thread: this pass's targets, which jobs reach which, and the reached targets' bodies. */
+	void GatherTargets();
 	void QueryJob(int32 JobIndex, TArray<FMGStrikeHit>& OutHits) const;
 	void FindContacts(TArray<FMGContactEvent>& OutContacts) const;
 

@@ -79,6 +79,8 @@ public:
 	virtual void PrepareForCopying() override;
 	virtual FText GetNodeTitle(ENodeTitleType::Type TitleType) const override;
 	virtual void PinConnectionListChanged(UEdGraphPin* Pin) override;
+	/** An edge's runtime object is RuntimeEdge; RuntimeNode is always null on edges. */
+	virtual void ValidateNodeDuringCompilation(class FCompilerResultsLog& MessageLog) const override;
 	//~ End UEdGraphNode interface
 
 	void UpdateCachedIcon();

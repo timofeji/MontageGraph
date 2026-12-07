@@ -316,6 +316,22 @@ void UMontageEdGraph::RequestDrain()
 		FTickerDelegate::CreateUObject(this, &UMontageEdGraph::ProcessPendingStaleRebuild), Delay);
 }
 
+int32 UMontageEdGraph::RebakeAllNodes()
+{
+	int32 Count = 0;
+	for (UEdGraphNode* Node : Nodes)
+	{
+		UMGEdNode_Montage* MontageNode = Cast<UMGEdNode_Montage>(Node);
+		if (MontageNode && MontageNode->RuntimeNode)
+		{
+			ScheduleRebuild(EMGRebuildScope::Node, MontageNode);
+			++Count;
+		}
+	}
+	FlushPendingRebuilds();
+	return Count;
+}
+
 void UMontageEdGraph::FlushPendingRebuilds()
 {
 	if (StaleNodeTicket.IsValid())

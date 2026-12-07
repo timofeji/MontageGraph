@@ -1,4 +1,4 @@
-﻿// Copyright (c) Timofej Jermolaev. Licensed under the MIT License; see LICENSE.
+// Copyright (c) Timofej Jermolaev. Licensed under the MIT License; see LICENSE.
 #include "MontageGraphDebugger.h"
 
 #include "Editor/UnrealEdEngine.h"
@@ -286,9 +286,9 @@ FString FMontageGraphDebugger::GetActorLabel(const AActor* InActor, const bool b
 		}
 		else if (NetMode == NM_Client)
 		{
-			// PIE numbers its client windows from 2; show them as Client 1, Client 2, ...
+			// The number the PIE window's title gives this client ("NetMode: Client 1"), so the two match.
 			const FWorldContext* PieContext = GEngine->GetWorldContextFromWorld(InActor->GetWorld());
-			const int32 ClientNumber = PieContext ? PieContext->PIEInstance - 1 : 0;
+			const int32 ClientNumber = PieContext ? PieContext->PIEInstance : 0;
 			FString Client = NSLOCTEXT("MontageGraphDebugger", "ClientWorld", "Client").ToString();
 			if (ClientNumber > 0)
 			{
